@@ -1,0 +1,145 @@
+name: DB CI
+
+on:
+  pull_request:
+    paths:
+      - 'demo_svcservicing/**'
+      - '.github/workflows/DB-CI.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'demo_svcservicing/**'
+      - '.github/workflows/DB-CI.yml'
+  workflow_dispatch:
+
+jobs:
+  build-db-package:
+    name: Build SQL Change Automation Package
+    runs-on:
+      - self-hosted
+      - windows
+
+    env:
+      SQLPROJ_PATH: demo_svcservicing\demo_svcservicing.sqlproj
+      SOLUTION_PATH: demo_svcservicing\demo_svcservicing.sln
+      PACKAGE_ID: demo_svcservicing
+      PACKAGE_VERSION: 1.0.${{ github.run_number }}
+      TEMP_SERVER_TYPE: sqlServer
+      TEMP_SERVER_NAME: tcp:SQLTST10Servicing.nonprod.corpint.net
+      TEMP_DATABASE_NAME: CI_demo_svcservicing
+      AUTH_METHOD_BUILD: windowsAuth
+      BUILD_CONFIGURATION: Release
+      ARTIFACT_DIR: artifacts
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Create artifact directory
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\$env:ARTIFACT_DIR" | Out-Null
+
+      - name: Locate MSBuild
+        id: msbuild
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (!(Test-Path $vswhere)) {
+            throw "vswhere.exe not found. Install Visual Studio Build Tools or Visual Studio."
+          }
+
+          $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe | Select-Object -First 1
+          if (-not $msbuild) {
+            throw "MSBuild.exe not found on runner."
+          }
+
+          Write-Host "MSBuild found at: $msbuild"
+          "path=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Locate NuGet
+        id: nuget
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $nuget = Get-Command nuget.exe -ErrorAction SilentlyContinue
+          if (-not $nuget) {
+            throw "nuget.exe not found on PATH. Install NuGet CLI on the runner."
+          }
+
+          Write-Host "NuGet found at: $($nuget.Source)"
+          "path=$($nuget.Source)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Validate Redgate installation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $sqlComparePaths = @(
+            "C:\Program Files (x86)\Red Gate\SQL Compare 16\SQLCompare.exe",
+            "C:\Program Files\Red Gate\SQL Compare 16\SQLCompare.exe"
+          )
+
+          $found = $sqlComparePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            throw "Redgate SQL Compare not found. Install Redgate SQL Change Automation / SQL Compare on the runner."
+          }
+
+          Write-Host "Redgate found at: $found"
+
+      - name: Restore solution packages
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "${{ steps.nuget.outputs.path }}" restore "$env:SOLUTION_PATH"
+
+      - name: Build SQL Change Automation project
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          & "${{ steps.msbuild.outputs.path }}" "$env:SQLPROJ_PATH" `
+            /t:Build `
+            /m `
+            /verbosity:minimal `
+            /p:Configuration=$env:BUILD_CONFIGURATION `
+            /p:PackageId=$env:PACKAGE_ID `
+            /p:PackageVersion=$env:PACKAGE_VERSION `
+            /p:TempServerType=$env:TEMP_SERVER_TYPE `
+            /p:TempServerNameBuild="$env:TEMP_SERVER_NAME" `
+            /p:TempDatabaseNameBuild="$env:TEMP_DATABASE_NAME" `
+            /p:AuthMethodBuild=$env:AUTH_METHOD_BUILD
+
+      - name: Collect generated NuGet package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $packages = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter *.nupkg |
+            Where-Object {
+              $_.FullName -notmatch '\\packages\\' -and
+              $_.FullName -notmatch '\\artifacts\\'
+            }
+
+          if (-not $packages) {
+            throw "No .nupkg file found after build."
+          }
+
+          foreach ($pkg in $packages) {
+            Copy-Item $pkg.FullName -Destination "$env:GITHUB_WORKSPACE\$env:ARTIFACT_DIR" -Force
+          }
+
+          Write-Host "Collected packages:"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\$env:ARTIFACT_DIR" -Filter *.nupkg | Select-Object FullName
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-nuget-package
+          path: artifacts\*.nupkg
+          if-no-files-found: error
